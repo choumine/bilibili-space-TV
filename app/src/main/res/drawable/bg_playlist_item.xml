@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape>
+            <solid android:color="@color/tv_surface_card_focused" />
+            <stroke
+                android:width="2.5dp"
+                android:color="@color/bili_pink" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <item android:state_selected="true">
+        <shape>
+            <solid android:color="#33FB7299" />
+            <stroke
+                android:width="1.5dp"
+                android:color="@color/bili_pink" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <solid android:color="#CC1A2233" />
+            <stroke
+                android:width="1dp"
+                android:color="#1AFFFFFF" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+</selector>

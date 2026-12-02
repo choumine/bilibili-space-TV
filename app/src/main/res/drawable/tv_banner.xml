@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Background -->
+    <path
+        android:fillColor="#111726"
+        android:pathData="M0,0 L320,0 L320,180 L0,180 Z" />
+    <!-- Accent diagonal glow -->
+    <path
+        android:fillColor="#22FB7299"
+        android:pathData="M180,0 L320,0 L320,180 L110,180 Z" />
+    <path
+        android:fillColor="#1A23ADE5"
+        android:pathData="M0,120 L190,180 L0,180 Z" />
+    <!-- Bilibili TV icon on left -->
+    <path
+        android:strokeColor="#FB7299"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M62,38 L78,56 M114,38 L98,56" />
+    <path
+        android:fillColor="#FB7299"
+        android:pathData="M50,56 L126,56 Q138,56 138,68 L138,118 Q138,130 126,130 L50,130 Q38,130 38,118 L38,68 Q38,56 50,56 Z" />
+    <path
+        android:fillColor="#111726"
+        android:pathData="M56,68 L120,68 Q126,68 126,74 L126,112 Q126,118 120,118 L56,118 Q50,118 50,112 L50,74 Q50,68 56,68 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M78,79 L106,93 L78,107 Z" />
+    <!-- Stylized TV bars on right representing playlist -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M162,68 L272,68 Q278,68 278,74 Q278,80 272,80 L162,80 Q156,80 156,74 Q156,68 162,68 Z" />
+    <path
+        android:fillColor="#23ADE5"
+        android:pathData="M162,92 L248,92 Q254,92 254,98 Q254,104 248,104 L162,104 Q156,104 156,98 Q156,92 162,92 Z" />
+    <path
+        android:fillColor="#99B0BAC9"
+        android:pathData="M162,116 L222,116 Q226,116 226,120 Q226,124 222,124 L162,124 Q158,124 158,120 Q158,116 162,116 Z" />
+</vector>

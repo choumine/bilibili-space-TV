@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BiliSpace TV</string>
+    <string name="hud_key_hints">↑↓ 切换视频   ·   ←→ 切换空间   ·   确认 播放列表   ·   菜单 管理空间与登录</string>
+    <string name="playlist_title">播放列表</string>
+    <string name="playlist_hints">↑↓ 选择视频   ·   确认 立即播放   ·   菜单 管理/登录   ·   返回 关闭</string>
+    <string name="menu_title_spaces">Bilibili Space ID 管理</string>
+    <string name="menu_subtitle_spaces">支持输入数字 Space ID 或空间链接，添加后可用左右键快速切换</string>
+    <string name="menu_title_account">Bilibili 账号登录</string>
+    <string name="login_guest_desc">未登录可直接播放（最高 480P~720P）；扫码登录 Bilibili 账号可解锁 1080P+ 高清画质与完整空间视频列表。</string>
+    <string name="qr_waiting_scan">请使用哔哩哔哩手机 App 扫描二维码登录</string>
+    <string name="qr_scanned_confirm">已扫码，请在手机上点击「确认登录」…</string>
+    <string name="qr_expired">二维码已过期，请点击「刷新二维码」</string>
+    <string name="qr_login_success">登录成功！正在刷新高清画质与播放列表…</string>
+    <string name="space_id_hint">输入 Space ID，如 1343321779</string>
+</resources>

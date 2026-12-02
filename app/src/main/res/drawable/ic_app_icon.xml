@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded dark slate background -->
+    <path
+        android:fillColor="#151C2C"
+        android:pathData="M24,0 L84,0 Q108,0 108,24 L108,84 Q108,108 84,108 L24,108 Q0,108 0,84 L0,24 Q0,0 24,0 Z" />
+    <!-- Antennae -->
+    <path
+        android:strokeColor="#FB7299"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M36,20 L46,32 M72,20 L62,32" />
+    <!-- TV body -->
+    <path
+        android:fillColor="#FB7299"
+        android:pathData="M26,32 L82,32 Q90,32 90,40 L90,76 Q90,84 82,84 L26,84 Q18,84 18,76 L18,40 Q18,32 26,32 Z" />
+    <!-- Inner screen -->
+    <path
+        android:fillColor="#111622"
+        android:pathData="M30,40 L78,40 Q82,40 82,44 L82,72 Q82,76 78,76 L30,76 Q26,76 26,72 L26,44 Q26,40 30,40 Z" />
+    <!-- Play triangle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M47,48 L67,58 L47,68 Z" />
+</vector>

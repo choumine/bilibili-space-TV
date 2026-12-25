@@ -19,6 +19,57 @@ object PlaybackResumeHelper {
         val insertedFallbackVideo: Boolean = false
     )
 
+    data class AnchoredWindowResult(
+        val videos: List<VideoItem>,
+        val anchorIndex: Int,
+        val hasMoreBefore: Boolean,
+        val hasMoreAfter: Boolean
+    )
+
+    /**
+     * Merges a bidirectional Bilibili medialist lookup around an anchor video:
+     * - [newerIncludingAnchor]: `direction=true&desc=true` (newest -> anchor)
+     * - [olderIncludingAnchor]: `direction=false&desc=true` (anchor -> oldest)
+     * Returns null if the anchor video is not present in either slice.
+     */
+    fun mergeAnchoredWindow(
+        newerIncludingAnchor: List<VideoItem>,
+        olderIncludingAnchor: List<VideoItem>,
+        anchorBvid: String,
+        anchorAid: Long,
+        pageSize: Int,
+        olderHasMore: Boolean
+    ): AnchoredWindowResult? {
+        val merged = mutableListOf<VideoItem>()
+        val seen = mutableSetOf<String>()
+
+        for (video in newerIncludingAnchor) {
+            if (video.bvid.isNotBlank() && seen.add(video.bvid)) {
+                merged.add(video)
+            }
+        }
+        for (video in olderIncludingAnchor) {
+            if (video.bvid.isNotBlank() && seen.add(video.bvid)) {
+                merged.add(video)
+            }
+        }
+
+        val anchorIndex = merged.indexOfFirst { item ->
+            (anchorBvid.isNotBlank() && item.bvid == anchorBvid) ||
+                (anchorAid > 0L && item.aid == anchorAid)
+        }
+        if (anchorIndex < 0) return null
+
+        val hasMoreBefore = newerIncludingAnchor.size >= pageSize
+        val hasMoreAfter = olderHasMore && merged.isNotEmpty()
+        return AnchoredWindowResult(
+            videos = merged,
+            anchorIndex = anchorIndex,
+            hasMoreBefore = hasMoreBefore,
+            hasMoreAfter = hasMoreAfter
+        )
+    }
+
     /**
      * Sanitizes a persisted playback timestamp so resuming never seeks past the end
      * (which would immediately fire STATE_ENDED) or performs meaningless sub-second seeks.

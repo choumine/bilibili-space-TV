@@ -54,9 +54,12 @@ class MainActivity : AppCompatActivity() {
         var currentIndex: Int = 0,
         var nextPage: Int = 1,
         var nextOid: Long? = null,
+        var firstOid: Long? = null,
         var hasMore: Boolean = true,
+        var hasMoreBefore: Boolean = false,
         var usedMedialist: Boolean = false,
-        var isLoadingMore: Boolean = false
+        var isLoadingMore: Boolean = false,
+        var isLoadingBefore: Boolean = false
     )
 
     private lateinit var binding: ActivityMainBinding
@@ -78,6 +81,7 @@ class MainActivity : AppCompatActivity() {
 
     private var loadSpaceJob: Job? = null
     private var loadMoreJob: Job? = null
+    private var loadBeforeJob: Job? = null
     private var playVideoJob: Job? = null
     private var qrLoginJob: Job? = null
     private var addSpaceJob: Job? = null
@@ -184,6 +188,7 @@ class MainActivity : AppCompatActivity() {
         qrLoginJob?.cancel()
         loadSpaceJob?.cancel()
         loadMoreJob?.cancel()
+        loadBeforeJob?.cancel()
         playVideoJob?.cancel()
         addSpaceJob?.cancel()
         player?.release()
@@ -246,6 +251,9 @@ class MainActivity : AppCompatActivity() {
             onVideoSelected = { index ->
                 closePlaylist()
                 playVideoAtIndex(index, showOsdHint = false)
+            },
+            onNearStartFocused = {
+                loadPreviousVideosIfNeeded(currentSpaceId)
             },
             onNearEndFocused = {
                 loadMoreVideosIfNeeded(currentSpaceId)
@@ -467,7 +475,6 @@ class MainActivity : AppCompatActivity() {
 
         val state = currentSpaceState(targetMid)
         if (state.videos.isNotEmpty()) {
-            refreshPlaylistAdapter()
             val checkpoint = sessionStore.getPlaybackCheckpoint(targetMid)
             val decision = PlaybackResumeHelper.resolveResumeInList(
                 videos = state.videos,
@@ -479,6 +486,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 state.currentIndex.coerceIn(0, state.videos.lastIndex)
             }
+            state.currentIndex = targetIdx
+            refreshPlaylistAdapter()
             val resumePos = if (decision.matchedCheckpoint) decision.positionMs else 0L
             val resumeHint = if (resumePos > 0L) {
                 "已切换到 ${channel?.displayName() ?: targetMid}，从 ${
@@ -505,6 +514,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         loadSpaceJob?.cancel()
         loadMoreJob?.cancel()
+        loadBeforeJob?.cancel()
         playVideoJob?.cancel()
 
         val state = if (forceReload) {
@@ -557,42 +567,81 @@ class MainActivity : AppCompatActivity() {
                 }
                 state.currentIndex = 0
                 state.nextPage = page.nextPage
+                state.firstOid = state.videos.firstOrNull()?.aid
                 state.nextOid = page.nextOid
                 state.hasMore = page.hasMore
+                state.hasMoreBefore = false
                 state.usedMedialist = page.usedMedialist
                 state.isLoadingMore = false
+                state.isLoadingBefore = false
 
-                // If resuming from a checkpoint not on page 1, scan a few additional pages to locate it
+                // If resuming a video that is NOT on page 1, jump directly to its true position in
+                // the UP's playlist using bidirectional medialist cursors (newer + older around aid)
+                // so Up/Down keys and the Playlist drawer stay accurately positioned.
                 if (checkpoint != null && checkpoint.bvid.isNotBlank() &&
-                    checkpoint.bvid !in state.seenBvids && state.hasMore
+                    checkpoint.bvid !in state.seenBvids
                 ) {
-                    var pagesFetched = 1
-                    while (pagesFetched < PlaybackResumeHelper.MAX_RESUME_LOOKUP_PAGES &&
-                        checkpoint.bvid !in state.seenBvids && state.hasMore
-                    ) {
-                        if (mid != currentSpaceId) return@launch
-                        showLoading("正在定位上次播放进度：${checkpoint.title.ifBlank { checkpoint.bvid }}...")
-                        try {
-                            val nextPageResult = apiClient.fetchSpaceVideos(
-                                mid = mid,
-                                page = state.nextPage,
-                                lastOid = state.nextOid,
-                                preferMedialist = state.usedMedialist
-                            )
-                            var addedCount = 0
-                            for (video in nextPageResult.videos) {
-                                if (state.seenBvids.add(video.bvid)) {
-                                    state.videos.add(video)
-                                    addedCount++
-                                }
+                    if (mid != currentSpaceId) return@launch
+                    showLoading("正在定位上次播放列表位置：${checkpoint.title.ifBlank { checkpoint.bvid }}...")
+
+                    val anchored = try {
+                        apiClient.fetchSpaceVideosAnchored(
+                            mid = mid,
+                            anchorBvid = checkpoint.bvid,
+                            anchorAid = checkpoint.aid,
+                            ps = 30
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+
+                    if (anchored != null && anchored.videos.isNotEmpty()) {
+                        if (!anchored.spaceName.isNullOrBlank()) {
+                            sessionStore.updateSpaceMetadata(mid, anchored.spaceName)
+                        }
+                        state.videos.clear()
+                        state.seenBvids.clear()
+                        for (video in anchored.videos) {
+                            if (state.seenBvids.add(video.bvid)) {
+                                state.videos.add(video)
                             }
-                            state.nextPage = nextPageResult.nextPage
-                            state.nextOid = nextPageResult.nextOid
-                            state.hasMore = nextPageResult.hasMore && addedCount > 0
-                            pagesFetched++
-                            if (addedCount == 0) break
-                        } catch (_: Exception) {
-                            break
+                        }
+                        state.currentIndex = anchored.anchorIndex.coerceIn(0, state.videos.lastIndex)
+                        state.firstOid = state.videos.firstOrNull()?.aid
+                        state.nextOid = state.videos.lastOrNull()?.aid
+                        state.hasMoreBefore = anchored.hasMoreBefore
+                        state.hasMore = anchored.hasMoreAfter
+                        state.usedMedialist = true
+                    } else if (state.hasMore) {
+                        // Fallback: scan up to MAX_RESUME_LOOKUP_PAGES sequentially if anchor wasn't found
+                        var pagesFetched = 1
+                        while (pagesFetched < PlaybackResumeHelper.MAX_RESUME_LOOKUP_PAGES &&
+                            checkpoint.bvid !in state.seenBvids && state.hasMore
+                        ) {
+                            if (mid != currentSpaceId) return@launch
+                            try {
+                                val nextPageResult = apiClient.fetchSpaceVideos(
+                                    mid = mid,
+                                    page = state.nextPage,
+                                    lastOid = state.nextOid,
+                                    preferMedialist = state.usedMedialist
+                                )
+                                var addedCount = 0
+                                for (video in nextPageResult.videos) {
+                                    if (state.seenBvids.add(video.bvid)) {
+                                        state.videos.add(video)
+                                        addedCount++
+                                    }
+                                }
+                                state.nextPage = nextPageResult.nextPage
+                                state.nextOid = nextPageResult.nextOid
+                                state.usedMedialist = nextPageResult.usedMedialist
+                                state.hasMore = nextPageResult.hasMore && addedCount > 0
+                                pagesFetched++
+                                if (addedCount == 0) break
+                            } catch (_: Exception) {
+                                break
+                            }
                         }
                     }
                 }
@@ -628,8 +677,9 @@ class MainActivity : AppCompatActivity() {
                             } 续播：${targetVideo.title}"
                         }
 
-                        decision.matchedCheckpoint && (state.currentIndex > 0 || decision.insertedFallbackVideo) -> {
-                            "已恢复至上次视频 (${state.currentIndex + 1}/${state.videos.size})：${targetVideo.title}"
+                        decision.matchedCheckpoint &&
+                            (state.currentIndex > 0 || state.hasMoreBefore || decision.insertedFallbackVideo) -> {
+                            "已恢复至上次视频：${targetVideo.title}"
                         }
 
                         else -> null
@@ -648,6 +698,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadPreviousVideosIfNeeded(mid: String, onLoaded: ((Int) -> Unit)? = null) {
+        val state = currentSpaceState(mid)
+        if (!state.hasMoreBefore || state.isLoadingBefore) {
+            onLoaded?.invoke(0)
+            return
+        }
+        val anchorOid = state.firstOid ?: state.videos.firstOrNull()?.aid ?: 0L
+        if (anchorOid <= 0L) {
+            state.hasMoreBefore = false
+            onLoaded?.invoke(0)
+            return
+        }
+
+        state.isLoadingBefore = true
+        loadBeforeJob = lifecycleScope.launch {
+            var prependedCount = 0
+            try {
+                val page = apiClient.fetchSpaceVideosBefore(
+                    mid = mid,
+                    firstOid = anchorOid,
+                    ps = 30
+                )
+                val newItems = page.videos.filter { it.bvid.isNotBlank() && it.bvid !in state.seenBvids }
+                if (newItems.isNotEmpty()) {
+                    for (video in newItems) {
+                        state.seenBvids.add(video.bvid)
+                    }
+                    state.videos.addAll(0, newItems)
+                    state.currentIndex += newItems.size
+                    state.firstOid = state.videos.firstOrNull()?.aid
+                    state.hasMoreBefore = page.hasMore
+                    prependedCount = newItems.size
+
+                    if (mid == currentSpaceId) {
+                        playlistAdapter.prependItems(newItems, state.currentIndex, state.hasMoreBefore)
+                        updatePlaylistHeaderSubtitle()
+                        updateVideoHudInfo()
+                    }
+                } else {
+                    state.hasMoreBefore = false
+                    if (mid == currentSpaceId) {
+                        playlistAdapter.setHasMoreBefore(false)
+                        updatePlaylistHeaderSubtitle()
+                        updateVideoHudInfo()
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-fatal upward pagination error; user can retry pressing Up
+            } finally {
+                state.isLoadingBefore = false
+            }
+            onLoaded?.invoke(prependedCount)
+        }
+    }
+
     private fun loadMoreVideosIfNeeded(mid: String, onLoaded: (() -> Unit)? = null) {
         val state = currentSpaceState(mid)
         if (!state.hasMore || state.isLoadingMore) {
@@ -663,18 +768,20 @@ class MainActivity : AppCompatActivity() {
                     lastOid = state.nextOid,
                     preferMedialist = state.usedMedialist
                 )
-                var addedCount = 0
+                val addedItems = mutableListOf<VideoItem>()
                 for (video in page.videos) {
                     if (state.seenBvids.add(video.bvid)) {
                         state.videos.add(video)
-                        addedCount++
+                        addedItems.add(video)
                     }
                 }
                 state.nextPage = page.nextPage
                 state.nextOid = page.nextOid
-                state.hasMore = page.hasMore && addedCount > 0
+                state.usedMedialist = page.usedMedialist
+                state.hasMore = page.hasMore && addedItems.isNotEmpty()
                 if (mid == currentSpaceId) {
-                    refreshPlaylistAdapter()
+                    playlistAdapter.appendItems(addedItems)
+                    updatePlaylistHeaderSubtitle()
                     updateVideoHudInfo()
                 }
                 onLoaded?.invoke()
@@ -717,9 +824,17 @@ class MainActivity : AppCompatActivity() {
         if (!customOsdHint.isNullOrBlank()) {
             showOsd(customOsdHint, durationMs = 3200L)
         } else if (showOsdHint) {
-            showOsd("正在播放 (${safeIndex + 1}/${state.videos.size})：${video.title}")
+            val prefix = if (state.hasMoreBefore) {
+                "正在播放"
+            } else {
+                "正在播放 (${safeIndex + 1}/${state.videos.size})"
+            }
+            showOsd("$prefix：${video.title}")
         }
 
+        if (safeIndex <= 5 && state.hasMoreBefore) {
+            loadPreviousVideosIfNeeded(currentSpaceId)
+        }
         if (safeIndex >= state.videos.size - 5) {
             loadMoreVideosIfNeeded(currentSpaceId)
         }
@@ -827,12 +942,25 @@ class MainActivity : AppCompatActivity() {
     private fun playPreviousVideo() {
         val state = currentSpaceState()
         if (state.videos.isEmpty()) return
-        if (state.currentIndex <= 0) {
-            showOsd("已经是最新（第一个）视频")
-            showHudTemporary()
+        if (state.currentIndex > 0) {
+            playVideoAtIndex(state.currentIndex - 1, showOsdHint = true)
             return
         }
-        playVideoAtIndex(state.currentIndex - 1, showOsdHint = true)
+        if (state.hasMoreBefore) {
+            showOsd("正在加载更新的视频...")
+            loadPreviousVideosIfNeeded(currentSpaceId) { addedCount ->
+                val updated = currentSpaceState()
+                if (addedCount > 0 && updated.currentIndex > 0) {
+                    playVideoAtIndex(updated.currentIndex - 1, showOsdHint = true)
+                } else {
+                    showOsd("已经是最新（第一个）视频")
+                    showHudTemporary()
+                }
+            }
+        } else {
+            showOsd("已经是最新（第一个）视频")
+            showHudTemporary()
+        }
     }
 
     private fun playNextVideo(autoAdvance: Boolean = false) {
@@ -855,7 +983,11 @@ class MainActivity : AppCompatActivity() {
             }
         } else if (autoAdvance) {
             showOsd("播放列表已播完，从头循环播放")
-            playVideoAtIndex(0, showOsdHint = false)
+            if (state.hasMoreBefore) {
+                loadSpacePlaylist(currentSpaceId, forceReload = true, restoreCheckpoint = false)
+            } else {
+                playVideoAtIndex(0, showOsdHint = false)
+            }
         } else {
             showOsd("已经是最后一个视频")
             showHudTemporary()
@@ -904,13 +1036,22 @@ class MainActivity : AppCompatActivity() {
         binding.playlistOverlay.visibility = View.VISIBLE
 
         val targetIndex = state.currentIndex.coerceIn(0, state.videos.lastIndex)
+        focusPlaylistItem(targetIndex, retriesLeft = 5)
+    }
+
+    private fun focusPlaylistItem(targetIndex: Int, retriesLeft: Int) {
+        if (!isPlaylistVisible()) return
         binding.playlistRecyclerView.post {
+            if (!isPlaylistVisible()) return@post
             val lm = binding.playlistRecyclerView.layoutManager as? LinearLayoutManager
             lm?.scrollToPositionWithOffset(targetIndex, 120)
-            binding.playlistRecyclerView.post {
+            binding.playlistRecyclerView.postOnAnimation {
+                if (!isPlaylistVisible()) return@postOnAnimation
                 val holder = binding.playlistRecyclerView.findViewHolderForAdapterPosition(targetIndex)
                 if (holder != null) {
                     holder.itemView.requestFocus()
+                } else if (retriesLeft > 0) {
+                    focusPlaylistItem(targetIndex, retriesLeft - 1)
                 } else {
                     binding.playlistRecyclerView.requestFocus()
                 }
@@ -925,12 +1066,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPlaylistAdapter() {
         val state = currentSpaceState()
+        updatePlaylistHeaderSubtitle()
+        playlistAdapter.submitData(state.videos, state.currentIndex, state.hasMoreBefore)
+    }
+
+    private fun updatePlaylistHeaderSubtitle() {
+        val state = currentSpaceState()
         val channel = sessionStore.getSpaces().find { it.mid == currentSpaceId }
         binding.playlistHeaderTitle.text = channel?.displayName() ?: "播放列表"
         val moreHint = if (state.hasMore) "+" else ""
-        binding.playlistHeaderSubtitle.text =
+        binding.playlistHeaderSubtitle.text = if (state.hasMoreBefore) {
+            "Space ID: $currentSpaceId · 已定位续播附近 ${state.videos.size}$moreHint 个视频（上下翻页可继续加载）"
+        } else {
             "Space ID: $currentSpaceId · 已加载 ${state.videos.size}$moreHint 个视频"
-        playlistAdapter.submitData(state.videos, state.currentIndex)
+        }
     }
 
     private fun updatePlayPauseButtonText() {
@@ -1197,8 +1346,11 @@ class MainActivity : AppCompatActivity() {
         binding.hudVideoTitle.text = video.title
         val moreHint = if (state.hasMore) "+" else ""
         val playStatus = if (player?.isPlaying == true) "播放中" else "已暂停"
-        binding.hudVideoMeta.text =
+        binding.hudVideoMeta.text = if (state.hasMoreBefore) {
+            "已定位续播队列（当前窗口 ${state.currentIndex + 1} / ${state.videos.size}$moreHint）  ·  $playStatus"
+        } else {
             "第 ${state.currentIndex + 1} / ${state.videos.size}$moreHint 个视频  ·  $playStatus"
+        }
     }
 
     private fun updatePlaybackProgress() {

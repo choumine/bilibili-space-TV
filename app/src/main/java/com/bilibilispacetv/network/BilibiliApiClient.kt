@@ -4,10 +4,12 @@ import com.bilibilispacetv.data.BilibiliSessionStore
 import com.bilibilispacetv.model.PlayStreamInfo
 import com.bilibilispacetv.model.QrCodeSession
 import com.bilibilispacetv.model.QrPollResult
+import com.bilibilispacetv.model.SpaceAnchoredPlaylist
 import com.bilibilispacetv.model.SpaceChannel
 import com.bilibilispacetv.model.SpaceVideosPage
 import com.bilibilispacetv.model.UserAccount
 import com.bilibilispacetv.model.VideoItem
+import com.bilibilispacetv.util.PlaybackResumeHelper
 import com.bilibilispacetv.util.SpaceIdParser
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -178,7 +180,78 @@ class BilibiliApiClient(
         }
 
         // Works reliably even without login (once buvid3/buvid4 are present) and as -352/412 fallback.
-        fetchViaMedialist(mid = mid, page = page, lastOid = lastOid)
+        fetchViaMedialist(mid = mid, page = page, lastOid = lastOid, directionNewer = false)
+    }
+
+    /**
+     * Directly loads a contiguous playlist window centered around [anchorBvid] / [anchorAid]
+     * using Bilibili's bidirectional medialist cursor (`direction=true` for newer/previous videos
+     * and `direction=false` for older/next videos). Allows instant positioning even hundreds of
+     * videos deep into an UP's upload history.
+     */
+    suspend fun fetchSpaceVideosAnchored(
+        mid: String,
+        anchorBvid: String,
+        anchorAid: Long,
+        ps: Int = 30
+    ): SpaceAnchoredPlaylist? = withContext(Dispatchers.IO) {
+        ensureSessionInitialized()
+
+        val resolvedAid = if (anchorAid > 0L) anchorAid else fetchVideoAid(anchorBvid)
+        if (resolvedAid <= 0L) return@withContext null
+
+        val newerPage = fetchViaMedialist(
+            mid = mid,
+            page = 1,
+            lastOid = resolvedAid,
+            directionNewer = true,
+            ps = ps
+        )
+        val olderPage = fetchViaMedialist(
+            mid = mid,
+            page = 1,
+            lastOid = resolvedAid,
+            directionNewer = false,
+            ps = ps
+        )
+
+        val merged = PlaybackResumeHelper.mergeAnchoredWindow(
+            newerIncludingAnchor = newerPage.videos,
+            olderIncludingAnchor = olderPage.videos,
+            anchorBvid = anchorBvid,
+            anchorAid = resolvedAid,
+            pageSize = ps,
+            olderHasMore = olderPage.hasMore
+        ) ?: return@withContext null
+
+        SpaceAnchoredPlaylist(
+            videos = merged.videos,
+            anchorIndex = merged.anchorIndex,
+            hasMoreBefore = merged.hasMoreBefore,
+            hasMoreAfter = merged.hasMoreAfter,
+            spaceName = newerPage.spaceName ?: olderPage.spaceName
+        )
+    }
+
+    /**
+     * Loads newer (previous) videos above [firstOid] using `direction=true&desc=true`.
+     */
+    suspend fun fetchSpaceVideosBefore(
+        mid: String,
+        firstOid: Long,
+        ps: Int = 30
+    ): SpaceVideosPage = withContext(Dispatchers.IO) {
+        ensureSessionInitialized()
+        val page = fetchViaMedialist(
+            mid = mid,
+            page = 1,
+            lastOid = firstOid,
+            directionNewer = true,
+            ps = ps
+        )
+        // Bilibili medialist with direction=true may still report has_more=true when fewer than ps
+        // items remain at the top; rely on returned count >= ps.
+        page.copy(hasMore = page.videos.size >= ps)
     }
 
     private fun fetchViaWbiArcSearch(mid: String, page: Int): SpaceVideosPage? {
@@ -249,10 +322,16 @@ class BilibiliApiClient(
         )
     }
 
-    private fun fetchViaMedialist(mid: String, page: Int, lastOid: Long?): SpaceVideosPage {
-        val ps = 30
+    private fun fetchViaMedialist(
+        mid: String,
+        page: Int,
+        lastOid: Long?,
+        directionNewer: Boolean = false,
+        ps: Int = 30
+    ): SpaceVideosPage {
+        val direction = if (directionNewer) "true" else "false"
         val urlBuilder = StringBuilder(
-            "https://api.bilibili.com/x/v2/medialist/resource/list?type=1&otype=2&biz_id=$mid&ps=$ps&direction=false&desc=true"
+            "https://api.bilibili.com/x/v2/medialist/resource/list?type=1&otype=2&biz_id=$mid&ps=$ps&direction=$direction&desc=true"
         )
         if (lastOid != null && lastOid > 0L) {
             urlBuilder.append("&oid=").append(lastOid)
@@ -351,6 +430,19 @@ class BilibiliApiClient(
         )
         if (root.int("code") != 0) return 0L
         return root.obj("data").long("cid")
+    }
+
+    private fun fetchVideoAid(bvid: String): Long {
+        if (bvid.isBlank()) return 0L
+        return try {
+            val root = getJson(
+                url = "https://api.bilibili.com/x/web-interface/view?bvid=$bvid",
+                referer = "https://www.bilibili.com/video/$bvid"
+            )
+            if (root.int("code") != 0) 0L else root.obj("data").long("aid")
+        } catch (_: Exception) {
+            0L
+        }
     }
 
     private fun tryFetchDashPlayUrl(bvid: String, cid: Long): PlayStreamInfo? {

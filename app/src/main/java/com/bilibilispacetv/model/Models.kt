@@ -56,6 +56,14 @@ data class SpaceVideosPage(
     val spaceName: String? = null
 )
 
+data class SpaceAnchoredPlaylist(
+    val videos: List<VideoItem>,
+    val anchorIndex: Int,
+    val hasMoreBefore: Boolean,
+    val hasMoreAfter: Boolean,
+    val spaceName: String? = null
+)
+
 sealed class PlayStreamInfo {
     abstract val quality: Int
     abstract val qualityDesc: String

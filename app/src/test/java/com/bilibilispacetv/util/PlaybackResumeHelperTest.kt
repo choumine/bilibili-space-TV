@@ -136,4 +136,66 @@ class PlaybackResumeHelperTest {
         assertFalse(decision.matchedCheckpoint)
         assertFalse(decision.insertedFallbackVideo)
     }
+
+    @Test
+    fun mergeAnchoredWindow_stitchesPreviousAndNextVideosInExactOrder() {
+        val vPrev2 = sampleVideo("BV100").copy(aid = 100L)
+        val vPrev1 = sampleVideo("BV101").copy(aid = 101L)
+        val vAnchor = sampleVideo("BV102").copy(aid = 102L)
+        val vNext1 = sampleVideo("BV103").copy(aid = 103L)
+        val vNext2 = sampleVideo("BV104").copy(aid = 104L)
+
+        // Newer slice (direction=true, ps=3) ends with anchor and is full -> hasMoreBefore = true
+        val result = PlaybackResumeHelper.mergeAnchoredWindow(
+            newerIncludingAnchor = listOf(vPrev2, vPrev1, vAnchor),
+            olderIncludingAnchor = listOf(vAnchor, vNext1, vNext2),
+            anchorBvid = "BV102",
+            anchorAid = 102L,
+            pageSize = 3,
+            olderHasMore = true
+        )
+
+        requireNotNull(result)
+        assertEquals(listOf("BV100", "BV101", "BV102", "BV103", "BV104"), result.videos.map { it.bvid })
+        assertEquals(2, result.anchorIndex)
+        assertEquals("BV101", result.videos[result.anchorIndex - 1].bvid)
+        assertEquals("BV103", result.videos[result.anchorIndex + 1].bvid)
+        assertTrue(result.hasMoreBefore)
+        assertTrue(result.hasMoreAfter)
+    }
+
+    @Test
+    fun mergeAnchoredWindow_setsHasMoreBeforeFalseWhenNearTopOfSpace() {
+        val vTop = sampleVideo("BV1").copy(aid = 1L)
+        val vAnchor = sampleVideo("BV2").copy(aid = 2L)
+        val vNext = sampleVideo("BV3").copy(aid = 3L)
+
+        val result = PlaybackResumeHelper.mergeAnchoredWindow(
+            newerIncludingAnchor = listOf(vTop, vAnchor),
+            olderIncludingAnchor = listOf(vAnchor, vNext),
+            anchorBvid = "BV2",
+            anchorAid = 2L,
+            pageSize = 30,
+            olderHasMore = false
+        )
+
+        requireNotNull(result)
+        assertEquals(listOf("BV1", "BV2", "BV3"), result.videos.map { it.bvid })
+        assertEquals(1, result.anchorIndex)
+        assertFalse(result.hasMoreBefore)
+        assertFalse(result.hasMoreAfter)
+    }
+
+    @Test
+    fun mergeAnchoredWindow_returnsNullWhenAnchorMissing() {
+        val result = PlaybackResumeHelper.mergeAnchoredWindow(
+            newerIncludingAnchor = listOf(sampleVideo("BV1").copy(aid = 1L)),
+            olderIncludingAnchor = listOf(sampleVideo("BV2").copy(aid = 2L)),
+            anchorBvid = "BV_DELETED",
+            anchorAid = 999L,
+            pageSize = 30,
+            olderHasMore = false
+        )
+        assertEquals(null, result)
+    }
 }

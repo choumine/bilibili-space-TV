@@ -1,6 +1,8 @@
 package com.bilibilispacetv.data
 
+import android.annotation.SuppressLint
 import android.content.Context
+import com.bilibilispacetv.model.PlaybackCheckpoint
 import com.bilibilispacetv.model.SpaceChannel
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
@@ -16,6 +18,7 @@ class BilibiliSessionStore(context: Context) {
         private const val KEY_CURRENT_SPACE_ID = "current_space_id"
         private const val KEY_COOKIES_JSON = "cookies_json"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
+        private const val KEY_PLAYBACK_CHECKPOINTS_JSON = "playback_checkpoints_json"
 
         private val LOGIN_COOKIE_KEYS = setOf(
             "SESSDATA",
@@ -96,10 +99,48 @@ class BilibiliSessionStore(context: Context) {
         if (list.size <= 1) return list
         list.removeAll { it.mid == mid }
         saveSpaces(list)
+        clearPlaybackCheckpoint(mid)
         if (getCurrentSpaceId() == mid && list.isNotEmpty()) {
             setCurrentSpaceId(list.first().mid)
         }
         return list
+    }
+
+    @Synchronized
+    fun getPlaybackCheckpoint(spaceMid: String): PlaybackCheckpoint? {
+        return getAllPlaybackCheckpoints()[spaceMid]
+    }
+
+    @Synchronized
+    @SuppressLint("ApplySharedPref")
+    fun savePlaybackCheckpoint(checkpoint: PlaybackCheckpoint, commitSync: Boolean = false) {
+        if (checkpoint.spaceMid.isBlank() || checkpoint.bvid.isBlank()) return
+        val map = getAllPlaybackCheckpoints().toMutableMap()
+        map[checkpoint.spaceMid] = checkpoint
+        val editor = prefs.edit().putString(KEY_PLAYBACK_CHECKPOINTS_JSON, gson.toJson(map))
+        if (commitSync) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
+    }
+
+    @Synchronized
+    fun clearPlaybackCheckpoint(spaceMid: String) {
+        val map = getAllPlaybackCheckpoints().toMutableMap()
+        if (map.remove(spaceMid) != null) {
+            prefs.edit().putString(KEY_PLAYBACK_CHECKPOINTS_JSON, gson.toJson(map)).apply()
+        }
+    }
+
+    private fun getAllPlaybackCheckpoints(): Map<String, PlaybackCheckpoint> {
+        val json = prefs.getString(KEY_PLAYBACK_CHECKPOINTS_JSON, null) ?: return emptyMap()
+        return try {
+            val type = object : TypeToken<Map<String, PlaybackCheckpoint>>() {}.type
+            gson.fromJson<Map<String, PlaybackCheckpoint>>(json, type) ?: emptyMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
     }
 
     @Synchronized

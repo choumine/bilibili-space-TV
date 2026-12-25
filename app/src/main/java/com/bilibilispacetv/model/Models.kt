@@ -20,6 +20,33 @@ data class VideoItem(
     val pubTime: Long = 0L
 )
 
+data class PlaybackCheckpoint(
+    val spaceMid: String,
+    val bvid: String,
+    val aid: Long = 0L,
+    val cid: Long = 0L,
+    val title: String = "",
+    val coverUrl: String = "",
+    val durationSeconds: Int = 0,
+    val authorName: String = "",
+    val playCount: Long = 0L,
+    val pubTime: Long = 0L,
+    val positionMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+) {
+    fun toVideoItem(): VideoItem = VideoItem(
+        bvid = bvid,
+        aid = aid,
+        cid = cid,
+        title = title.ifBlank { bvid },
+        coverUrl = coverUrl,
+        durationSeconds = durationSeconds,
+        authorName = authorName,
+        playCount = playCount,
+        pubTime = pubTime
+    )
+}
+
 data class SpaceVideosPage(
     val videos: List<VideoItem>,
     val hasMore: Boolean,

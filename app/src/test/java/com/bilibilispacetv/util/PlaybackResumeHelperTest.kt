@@ -1,0 +1,139 @@
+package com.bilibilispacetv.util
+
+import com.bilibilispacetv.model.PlaybackCheckpoint
+import com.bilibilispacetv.model.VideoItem
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlaybackResumeHelperTest {
+
+    private fun sampleVideo(bvid: String, durationSeconds: Int = 300): VideoItem = VideoItem(
+        bvid = bvid,
+        aid = 100L,
+        cid = 200L,
+        title = "Video $bvid",
+        coverUrl = "",
+        durationSeconds = durationSeconds,
+        authorName = "UP"
+    )
+
+    @Test
+    fun sanitizeResumePositionMs_handlesNearStartMiddleAndNearEnd() {
+        assertEquals(0L, PlaybackResumeHelper.sanitizeResumePositionMs(0L, 300_000L))
+        assertEquals(0L, PlaybackResumeHelper.sanitizeResumePositionMs(1_000L, 300_000L))
+        assertEquals(95_000L, PlaybackResumeHelper.sanitizeResumePositionMs(95_000L, 300_000L))
+        assertEquals(297_000L, PlaybackResumeHelper.sanitizeResumePositionMs(299_500L, 300_000L))
+        assertEquals(297_000L, PlaybackResumeHelper.sanitizeResumePositionMs(350_000L, 300_000L))
+    }
+
+    @Test
+    fun sanitizeResumePositionMs_handlesShortOrUnknownDuration() {
+        assertEquals(0L, PlaybackResumeHelper.sanitizeResumePositionMs(3_000L, 5_000L))
+        assertEquals(42_000L, PlaybackResumeHelper.sanitizeResumePositionMs(42_000L, 0L))
+    }
+
+    @Test
+    fun shouldPersistPeriodicProgress_respectsIntervalAndDelta() {
+        // New video always persists immediately
+        assertTrue(
+            PlaybackResumeHelper.shouldPersistPeriodicProgress(
+                lastSavedBvid = "BV1",
+                currentBvid = "BV2",
+                lastSavedPositionMs = 10_000L,
+                currentPositionMs = 0L,
+                lastSavedAtMs = 1_000L,
+                nowMs = 1_500L
+            )
+        )
+        // Too soon (< 3s)
+        assertFalse(
+            PlaybackResumeHelper.shouldPersistPeriodicProgress(
+                lastSavedBvid = "BV1",
+                currentBvid = "BV1",
+                lastSavedPositionMs = 10_000L,
+                currentPositionMs = 12_500L,
+                lastSavedAtMs = 1_000L,
+                nowMs = 3_500L
+            )
+        )
+        // Elapsed >= 3s but paused (position didn't move)
+        assertFalse(
+            PlaybackResumeHelper.shouldPersistPeriodicProgress(
+                lastSavedBvid = "BV1",
+                currentBvid = "BV1",
+                lastSavedPositionMs = 10_000L,
+                currentPositionMs = 10_500L,
+                lastSavedAtMs = 1_000L,
+                nowMs = 5_000L
+            )
+        )
+        // Elapsed >= 3s and moved >= 1.5s
+        assertTrue(
+            PlaybackResumeHelper.shouldPersistPeriodicProgress(
+                lastSavedBvid = "BV1",
+                currentBvid = "BV1",
+                lastSavedPositionMs = 10_000L,
+                currentPositionMs = 13_500L,
+                lastSavedAtMs = 1_000L,
+                nowMs = 4_500L
+            )
+        )
+    }
+
+    @Test
+    fun resolveResumeInList_findsExistingVideoAndSanitizesPosition() {
+        val list = listOf(sampleVideo("BV1"), sampleVideo("BV2"), sampleVideo("BV3"))
+        val checkpoint = PlaybackCheckpoint(
+            spaceMid = "1343321779",
+            bvid = "BV2",
+            durationSeconds = 300,
+            positionMs = 125_000L
+        )
+        val decision = PlaybackResumeHelper.resolveResumeInList(
+            videos = list,
+            checkpoint = checkpoint,
+            allowFallbackInsert = true
+        )
+        assertEquals(1, decision.index)
+        assertEquals(125_000L, decision.positionMs)
+        assertTrue(decision.matchedCheckpoint)
+        assertFalse(decision.insertedFallbackVideo)
+    }
+
+    @Test
+    fun resolveResumeInList_insertsFallbackWhenMissingAndAllowed() {
+        val list = listOf(sampleVideo("BV1"), sampleVideo("BV2"))
+        val checkpoint = PlaybackCheckpoint(
+            spaceMid = "1343321779",
+            bvid = "BV_OLD",
+            title = "Deep History Video",
+            durationSeconds = 200,
+            positionMs = 80_000L
+        )
+        val decision = PlaybackResumeHelper.resolveResumeInList(
+            videos = list,
+            checkpoint = checkpoint,
+            allowFallbackInsert = true
+        )
+        assertEquals(0, decision.index)
+        assertEquals(80_000L, decision.positionMs)
+        assertTrue(decision.matchedCheckpoint)
+        assertTrue(decision.insertedFallbackVideo)
+    }
+
+    @Test
+    fun resolveResumeInList_fallsBackToZeroWhenNoCheckpoint() {
+        val list = listOf(sampleVideo("BV1"), sampleVideo("BV2"))
+        val decision = PlaybackResumeHelper.resolveResumeInList(
+            videos = list,
+            checkpoint = null,
+            allowFallbackInsert = true
+        )
+        assertEquals(0, decision.index)
+        assertEquals(0L, decision.positionMs)
+        assertFalse(decision.matchedCheckpoint)
+        assertFalse(decision.insertedFallbackVideo)
+    }
+}

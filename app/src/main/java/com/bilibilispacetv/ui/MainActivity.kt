@@ -29,11 +29,13 @@ import com.bilibilispacetv.R
 import com.bilibilispacetv.data.BilibiliSessionStore
 import com.bilibilispacetv.databinding.ActivityMainBinding
 import com.bilibilispacetv.model.PlayStreamInfo
+import com.bilibilispacetv.model.PlaybackCheckpoint
 import com.bilibilispacetv.model.QrPollResult
 import com.bilibilispacetv.model.SpaceChannel
 import com.bilibilispacetv.model.UserAccount
 import com.bilibilispacetv.model.VideoItem
 import com.bilibilispacetv.network.BilibiliApiClient
+import com.bilibilispacetv.util.PlaybackResumeHelper
 import com.bilibilispacetv.util.QrCodeGenerator
 import com.bilibilispacetv.util.SpaceIdParser
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +72,7 @@ class MainActivity : AppCompatActivity() {
     private var currentSpaceId: String = BilibiliSessionStore.DEFAULT_SPACE_ID
     private var currentStream: PlayStreamInfo? = null
     private var currentVideo: VideoItem? = null
+    private var currentVideoSpaceId: String? = null
     private var currentStreamUrlAttempt: Int = 0
     private var activeQualityLabel: String = ""
 
@@ -101,6 +104,14 @@ class MainActivity : AppCompatActivity() {
 
     private var lastBackPressMs: Long = 0L
     private var wasPlayingBeforeStop: Boolean = false
+
+    // Resume-from-interruption tracking state
+    private var pendingResumePositionMs: Long = 0L
+    private var lastKnownPositionMs: Long = 0L
+    private var hasReachedReadyForCurrentVideo: Boolean = false
+    private var lastPersistedBvid: String? = null
+    private var lastPersistedPositionMs: Long = 0L
+    private var lastPersistedAtMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -153,15 +164,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        persistCurrentPlaybackState(commitSync = true)
+    }
+
     override fun onStop() {
         super.onStop()
         uiHandler.removeCallbacks(progressUpdateRunnable)
+        persistCurrentPlaybackState(commitSync = true)
         wasPlayingBeforeStop = player?.isPlaying == true
         player?.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        persistCurrentPlaybackState(commitSync = true)
         uiHandler.removeCallbacksAndMessages(null)
         qrLoginJob?.cancel()
         loadSpaceJob?.cancel()
@@ -193,6 +211,8 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         Player.STATE_READY -> {
+                            hasReachedReadyForCurrentVideo = true
+                            pendingResumePositionMs = 0L
                             hideLoading()
                             updatePlaybackProgress()
                             updatePlayPauseButtonText()
@@ -262,9 +282,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnErrorRetry.setOnClickListener {
             val state = currentSpaceState()
             if (state.videos.isEmpty()) {
-                loadSpacePlaylist(currentSpaceId, forceReload = true)
+                loadSpacePlaylist(currentSpaceId, forceReload = true, restoreCheckpoint = true)
             } else {
-                playVideoAtIndex(state.currentIndex, showOsdHint = false)
+                playVideoAtIndex(
+                    index = state.currentIndex,
+                    showOsdHint = false,
+                    resumePositionMs = effectiveCurrentPositionMs()
+                )
             }
         }
         binding.btnErrorOpenMenu.setOnClickListener {
@@ -332,8 +356,9 @@ class MainActivity : AppCompatActivity() {
             startQrLoginFlow()
         }
         binding.btnRefreshPlaylist.setOnClickListener {
+            persistCurrentPlaybackState(commitSync = false)
             closeMenu()
-            loadSpacePlaylist(currentSpaceId, forceReload = true)
+            loadSpacePlaylist(currentSpaceId, forceReload = true, restoreCheckpoint = true)
         }
         binding.btnLogout.setOnClickListener {
             performLogout()
@@ -352,7 +377,7 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 // Still proceed to fetch space playlist; fallback handles guest session
             }
-            loadSpacePlaylist(currentSpaceId, forceReload = false)
+            loadSpacePlaylist(currentSpaceId, forceReload = false, restoreCheckpoint = true)
         }
     }
 
@@ -360,7 +385,78 @@ class MainActivity : AppCompatActivity() {
         return spaceStates.getOrPut(mid) { SpacePlaylistState() }
     }
 
+    private fun effectiveCurrentPositionMs(): Long {
+        val exoPos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        return if (hasReachedReadyForCurrentVideo) {
+            lastKnownPositionMs = exoPos
+            exoPos
+        } else {
+            maxOf(pendingResumePositionMs, lastKnownPositionMs)
+        }
+    }
+
+    private fun persistCurrentPlaybackState(
+        commitSync: Boolean = false,
+        overridePositionMs: Long? = null
+    ) {
+        val video = currentVideo ?: return
+        val spaceMid = currentVideoSpaceId ?: return
+        val posMs = (overridePositionMs ?: effectiveCurrentPositionMs()).coerceAtLeast(0L)
+        val exoDurationMs = player?.duration?.takeIf { it > 0L } ?: 0L
+        val effectiveDurationSec = if (exoDurationMs > 0L) {
+            (exoDurationMs / 1000L).toInt().coerceAtLeast(video.durationSeconds)
+        } else {
+            video.durationSeconds
+        }
+        val nowMs = System.currentTimeMillis()
+        val checkpoint = PlaybackCheckpoint(
+            spaceMid = spaceMid,
+            bvid = video.bvid,
+            aid = video.aid,
+            cid = video.cid,
+            title = video.title,
+            coverUrl = video.coverUrl,
+            durationSeconds = effectiveDurationSec,
+            authorName = video.authorName,
+            playCount = video.playCount,
+            pubTime = video.pubTime,
+            positionMs = posMs,
+            updatedAtMs = nowMs
+        )
+        sessionStore.savePlaybackCheckpoint(checkpoint, commitSync = commitSync)
+        lastPersistedBvid = video.bvid
+        lastPersistedPositionMs = posMs
+        lastPersistedAtMs = nowMs
+    }
+
+    private fun maybePersistPeriodicProgress() {
+        val video = currentVideo ?: return
+        if (!hasReachedReadyForCurrentVideo) return
+        val posMs = effectiveCurrentPositionMs()
+        val nowMs = System.currentTimeMillis()
+        if (PlaybackResumeHelper.shouldPersistPeriodicProgress(
+                lastSavedBvid = lastPersistedBvid,
+                currentBvid = video.bvid,
+                lastSavedPositionMs = lastPersistedPositionMs,
+                currentPositionMs = posMs,
+                lastSavedAtMs = lastPersistedAtMs,
+                nowMs = nowMs
+            )
+        ) {
+            persistCurrentPlaybackState(commitSync = false, overridePositionMs = posMs)
+        }
+    }
+
     private fun selectSpaceAndPlay(targetMid: String) {
+        if (targetMid != currentSpaceId) {
+            persistCurrentPlaybackState(commitSync = false)
+            currentVideo = null
+            currentVideoSpaceId = null
+            currentStream = null
+            hasReachedReadyForCurrentVideo = false
+            pendingResumePositionMs = 0L
+            lastKnownPositionMs = 0L
+        }
         currentSpaceId = targetMid
         sessionStore.setCurrentSpaceId(targetMid)
         updateSpaceHeaderUi()
@@ -372,13 +468,41 @@ class MainActivity : AppCompatActivity() {
         val state = currentSpaceState(targetMid)
         if (state.videos.isNotEmpty()) {
             refreshPlaylistAdapter()
-            playVideoAtIndex(state.currentIndex.coerceIn(0, state.videos.lastIndex), showOsdHint = false)
+            val checkpoint = sessionStore.getPlaybackCheckpoint(targetMid)
+            val decision = PlaybackResumeHelper.resolveResumeInList(
+                videos = state.videos,
+                checkpoint = checkpoint,
+                allowFallbackInsert = false
+            )
+            val targetIdx = if (decision.matchedCheckpoint) {
+                decision.index
+            } else {
+                state.currentIndex.coerceIn(0, state.videos.lastIndex)
+            }
+            val resumePos = if (decision.matchedCheckpoint) decision.positionMs else 0L
+            val resumeHint = if (resumePos > 0L) {
+                "已切换到 ${channel?.displayName() ?: targetMid}，从 ${
+                    SpaceIdParser.formatDuration((resumePos / 1000L).toInt())
+                } 续播"
+            } else {
+                null
+            }
+            playVideoAtIndex(
+                index = targetIdx,
+                showOsdHint = false,
+                resumePositionMs = resumePos,
+                customOsdHint = resumeHint
+            )
         } else {
-            loadSpacePlaylist(targetMid, forceReload = false)
+            loadSpacePlaylist(targetMid, forceReload = false, restoreCheckpoint = true)
         }
     }
 
-    private fun loadSpacePlaylist(mid: String, forceReload: Boolean) {
+    private fun loadSpacePlaylist(
+        mid: String,
+        forceReload: Boolean,
+        restoreCheckpoint: Boolean = true
+    ) {
         loadSpaceJob?.cancel()
         loadMoreJob?.cancel()
         playVideoJob?.cancel()
@@ -389,6 +513,7 @@ class MainActivity : AppCompatActivity() {
             currentSpaceState(mid)
         }
 
+        val checkpoint = if (restoreCheckpoint) sessionStore.getPlaybackCheckpoint(mid) else null
         val channel = sessionStore.getSpaces().find { it.mid == mid }
         showLoading("正在获取 ${channel?.displayName() ?: "UP主 $mid"} 的视频列表...")
 
@@ -437,15 +562,84 @@ class MainActivity : AppCompatActivity() {
                 state.usedMedialist = page.usedMedialist
                 state.isLoadingMore = false
 
+                // If resuming from a checkpoint not on page 1, scan a few additional pages to locate it
+                if (checkpoint != null && checkpoint.bvid.isNotBlank() &&
+                    checkpoint.bvid !in state.seenBvids && state.hasMore
+                ) {
+                    var pagesFetched = 1
+                    while (pagesFetched < PlaybackResumeHelper.MAX_RESUME_LOOKUP_PAGES &&
+                        checkpoint.bvid !in state.seenBvids && state.hasMore
+                    ) {
+                        if (mid != currentSpaceId) return@launch
+                        showLoading("正在定位上次播放进度：${checkpoint.title.ifBlank { checkpoint.bvid }}...")
+                        try {
+                            val nextPageResult = apiClient.fetchSpaceVideos(
+                                mid = mid,
+                                page = state.nextPage,
+                                lastOid = state.nextOid,
+                                preferMedialist = state.usedMedialist
+                            )
+                            var addedCount = 0
+                            for (video in nextPageResult.videos) {
+                                if (state.seenBvids.add(video.bvid)) {
+                                    state.videos.add(video)
+                                    addedCount++
+                                }
+                            }
+                            state.nextPage = nextPageResult.nextPage
+                            state.nextOid = nextPageResult.nextOid
+                            state.hasMore = nextPageResult.hasMore && addedCount > 0
+                            pagesFetched++
+                            if (addedCount == 0) break
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                }
+
                 if (mid != currentSpaceId) return@launch
 
-                updateSpaceHeaderUi()
-                refreshPlaylistAdapter()
-
                 if (state.videos.isEmpty()) {
+                    updateSpaceHeaderUi()
+                    refreshPlaylistAdapter()
                     showError("该 Space ID ($mid) 暂无公开投稿视频")
                 } else {
-                    playVideoAtIndex(0, showOsdHint = false)
+                    val decision = PlaybackResumeHelper.resolveResumeInList(
+                        videos = state.videos,
+                        checkpoint = checkpoint,
+                        allowFallbackInsert = true
+                    )
+                    if (decision.insertedFallbackVideo && checkpoint != null) {
+                        val fallbackVideo = checkpoint.toVideoItem()
+                        if (state.seenBvids.add(fallbackVideo.bvid)) {
+                            state.videos.add(0, fallbackVideo)
+                        }
+                    }
+
+                    state.currentIndex = decision.index.coerceIn(0, state.videos.lastIndex)
+                    updateSpaceHeaderUi()
+                    refreshPlaylistAdapter()
+
+                    val targetVideo = state.videos[state.currentIndex]
+                    val resumeOsd = when {
+                        decision.matchedCheckpoint && decision.positionMs > 0L -> {
+                            "已从上次中断位置 ${
+                                SpaceIdParser.formatDuration((decision.positionMs / 1000L).toInt())
+                            } 续播：${targetVideo.title}"
+                        }
+
+                        decision.matchedCheckpoint && (state.currentIndex > 0 || decision.insertedFallbackVideo) -> {
+                            "已恢复至上次视频 (${state.currentIndex + 1}/${state.videos.size})：${targetVideo.title}"
+                        }
+
+                        else -> null
+                    }
+                    playVideoAtIndex(
+                        index = state.currentIndex,
+                        showOsdHint = false,
+                        resumePositionMs = decision.positionMs,
+                        customOsdHint = resumeOsd
+                    )
                 }
             } catch (e: Exception) {
                 if (mid != currentSpaceId) return@launch
@@ -492,23 +686,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun playVideoAtIndex(index: Int, showOsdHint: Boolean, resumePositionMs: Long = 0L) {
+    private fun playVideoAtIndex(
+        index: Int,
+        showOsdHint: Boolean,
+        resumePositionMs: Long = 0L,
+        customOsdHint: String? = null
+    ) {
         val state = currentSpaceState()
         if (state.videos.isEmpty()) return
         val safeIndex = index.coerceIn(0, state.videos.lastIndex)
         state.currentIndex = safeIndex
 
         val video = state.videos[safeIndex]
+        val safeResumeMs = resumePositionMs.coerceAtLeast(0L)
         currentVideo = video
+        currentVideoSpaceId = currentSpaceId
         currentStream = null
         currentStreamUrlAttempt = 0
         activeQualityLabel = ""
+        pendingResumePositionMs = safeResumeMs
+        lastKnownPositionMs = safeResumeMs
+        hasReachedReadyForCurrentVideo = false
+
+        persistCurrentPlaybackState(commitSync = false, overridePositionMs = safeResumeMs)
 
         playlistAdapter.updatePlayingIndex(safeIndex)
         updateVideoHudInfo()
         showHudTemporary()
 
-        if (showOsdHint) {
+        if (!customOsdHint.isNullOrBlank()) {
+            showOsd(customOsdHint, durationMs = 3200L)
+        } else if (showOsdHint) {
             showOsd("正在播放 (${safeIndex + 1}/${state.videos.size})：${video.title}")
         }
 
@@ -525,7 +733,7 @@ class MainActivity : AppCompatActivity() {
                 if (currentVideo?.bvid != video.bvid) return@launch
                 currentStream = stream
                 currentStreamUrlAttempt = 0
-                startExoPlayerStream(video, stream, urlIndex = 0, startPositionMs = resumePositionMs)
+                startExoPlayerStream(video, stream, urlIndex = 0, startPositionMs = safeResumeMs)
             } catch (e: Exception) {
                 if (currentVideo?.bvid != video.bvid) return@launch
                 showError("视频解析失败：${e.message ?: "未知错误"}")
@@ -540,6 +748,11 @@ class MainActivity : AppCompatActivity() {
         startPositionMs: Long = 0L
     ) {
         val exoPlayer = player ?: return
+        val safeStartMs = startPositionMs.coerceAtLeast(0L)
+        pendingResumePositionMs = safeStartMs
+        lastKnownPositionMs = safeStartMs
+        hasReachedReadyForCurrentVideo = false
+
         val dataSourceFactory = OkHttpDataSource.Factory(apiClient.mediaOkHttpClient)
             .setDefaultRequestProperties(apiClient.buildMediaHeaders(video.bvid))
         val mediaSourceFactory = ProgressiveMediaSource.Factory(dataSourceFactory)
@@ -563,9 +776,10 @@ class MainActivity : AppCompatActivity() {
 
         updateAccountBadgeUi(apiClient.currentAccount)
         exoPlayer.stop()
-        exoPlayer.setMediaSource(mediaSource)
-        if (startPositionMs > 0L) {
-            exoPlayer.seekTo(startPositionMs)
+        if (safeStartMs > 0L) {
+            exoPlayer.setMediaSource(mediaSource, safeStartMs)
+        } else {
+            exoPlayer.setMediaSource(mediaSource)
         }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -574,6 +788,7 @@ class MainActivity : AppCompatActivity() {
     private fun handlePlaybackError(error: PlaybackException) {
         val video = currentVideo
         val stream = currentStream
+        val resumePos = effectiveCurrentPositionMs()
         if (video != null && stream != null) {
             val maxUrls = when (stream) {
                 is PlayStreamInfo.Dash -> maxOf(stream.videoUrls.size, stream.audioUrls.size)
@@ -583,7 +798,12 @@ class MainActivity : AppCompatActivity() {
             if (nextAttempt < maxUrls) {
                 currentStreamUrlAttempt = nextAttempt
                 showLoading("主节点异常，正在切换备用线路...")
-                startExoPlayerStream(video, stream, urlIndex = nextAttempt)
+                startExoPlayerStream(
+                    video = video,
+                    stream = stream,
+                    urlIndex = nextAttempt,
+                    startPositionMs = resumePos
+                )
                 return
             }
             val fallback = stream.fallback
@@ -591,10 +811,16 @@ class MainActivity : AppCompatActivity() {
                 currentStream = fallback
                 currentStreamUrlAttempt = 0
                 showLoading("正在切换备用播放格式 (${fallback.qualityDesc})...")
-                startExoPlayerStream(video, fallback, urlIndex = 0)
+                startExoPlayerStream(
+                    video = video,
+                    stream = fallback,
+                    urlIndex = 0,
+                    startPositionMs = resumePos
+                )
                 return
             }
         }
+        persistCurrentPlaybackState(commitSync = true, overridePositionMs = resumePos)
         showError("播放出错 (${error.errorCodeName})，请按确认重试或切换视频")
     }
 
@@ -652,6 +878,7 @@ class MainActivity : AppCompatActivity() {
         val exoPlayer = player ?: return
         if (exoPlayer.isPlaying) {
             exoPlayer.pause()
+            persistCurrentPlaybackState(commitSync = false)
             showOsd("已暂停")
         } else {
             exoPlayer.play()
@@ -799,11 +1026,17 @@ class MainActivity : AppCompatActivity() {
         spaceStates.remove(channel.mid)
 
         if (wasCurrent && remaining.isNotEmpty()) {
+            currentVideo = null
+            currentVideoSpaceId = null
+            currentStream = null
+            hasReachedReadyForCurrentVideo = false
+            pendingResumePositionMs = 0L
+            lastKnownPositionMs = 0L
             currentSpaceId = remaining.first().mid
             sessionStore.setCurrentSpaceId(currentSpaceId)
             refreshSpaceListAdapter()
             showAddSpaceStatus("已删除 ${channel.displayName()}，已切换到 ${remaining.first().displayName()}", isError = false)
-            loadSpacePlaylist(currentSpaceId, forceReload = false)
+            loadSpacePlaylist(currentSpaceId, forceReload = false, restoreCheckpoint = true)
         } else {
             refreshSpaceListAdapter()
             showAddSpaceStatus("已删除：${channel.displayName()} (${channel.mid})", isError = false)
@@ -889,7 +1122,7 @@ class MainActivity : AppCompatActivity() {
                             showOsd("登录成功：${account.uname}，正在升级高清画质！")
 
                             // Re-resolve current video at higher quality while preserving playback position
-                            val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                            val resumePos = effectiveCurrentPositionMs()
                             val state = currentSpaceState()
                             if (state.videos.isNotEmpty()) {
                                 playVideoAtIndex(
@@ -898,7 +1131,7 @@ class MainActivity : AppCompatActivity() {
                                     resumePositionMs = resumePos
                                 )
                             } else {
-                                loadSpacePlaylist(currentSpaceId, forceReload = true)
+                                loadSpacePlaylist(currentSpaceId, forceReload = true, restoreCheckpoint = true)
                             }
                             break
                         }
@@ -972,7 +1205,7 @@ class MainActivity : AppCompatActivity() {
         val exoPlayer = player ?: return
         val durationMs = exoPlayer.duration.takeIf { it > 0L }
             ?: ((currentVideo?.durationSeconds ?: 0) * 1000L)
-        val positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val positionMs = effectiveCurrentPositionMs()
         val bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
 
         if (durationMs > 0L) {
@@ -989,6 +1222,7 @@ class MainActivity : AppCompatActivity() {
             binding.hudTimeText.text = "00:00 / 00:00"
         }
         updateVideoHudInfo()
+        maybePersistPeriodicProgress()
     }
 
     private fun showHudTemporary(durationMs: Long = 4500L) {
@@ -1209,6 +1443,7 @@ class MainActivity : AppCompatActivity() {
             keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE -> {
                 if (action == KeyEvent.ACTION_DOWN) {
                     player?.pause()
+                    persistCurrentPlaybackState(commitSync = false)
                     showOsd("已暂停")
                     showHudTemporary()
                 }
@@ -1233,6 +1468,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleBackExit() {
         val now = System.currentTimeMillis()
         if (now - lastBackPressMs < 2000L) {
+            persistCurrentPlaybackState(commitSync = true)
             finish()
         } else {
             lastBackPressMs = now
